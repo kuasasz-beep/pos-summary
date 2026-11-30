@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>POS 銷售彙整</title>
+<style>
+:root{color-scheme:light dark;font-family:-apple-system,"PingFang TC",sans-serif}
+body{margin:0;padding:16px;max-width:760px;margin-inline:auto}
+h1{font-size:22px}
+#drop{border:2px dashed #888;border-radius:16px;padding:32px 16px;text-align:center}
+#drop.on{border-color:#0a84ff;background:#0a84ff22}
+button,label.btn{font-size:16px;padding:10px 16px;border-radius:10px;border:0;background:#0a84ff;color:#fff;cursor:pointer;display:inline-block}
+button.alt{background:#8884;color:inherit}
+.row{display:flex;justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid #8883}
+.row{align-items:center}.row b{min-width:56px;text-align:right;font-size:22px}.row i{min-width:70px;text-align:right;font-style:normal;color:#888;font-size:13px}.hd{color:#888;font-size:13px}.hd b{font-size:13px;font-weight:normal}.hd i{margin-left:8px}
+.muted{color:#888;font-size:13px}.err{color:#d33}
+</style></head><body>
+<h1>POS 銷售彙整</h1>
+<div id="drop">
+  <div style="font-size:40px">📥</div>
+  <p id="fn"><b>把 POS 訂單檔（.xls）丟到這裡</b></p>
+  <label class="btn">或點這裡選檔案<input id="file" type="file" accept=".xls,.csv" hidden></label>
+</div>
+<p id="err" class="err"></p>
+<div id="out" hidden>
+  <p id="head"></p>
+  <p><button id="dl">匯出 CSV</button> <button id="cp" class="alt">複製文字</button></p>
+  <h3>銷售商品</h3><div id="items"></div>
+  <h3 id="gh">贈品</h3><div id="gifts"></div>
+</div>
+<p class="muted">檔案只在這台裝置上處理，不會上傳。</p>
+<script>
+// ---------- 讀 .xls（OLE 容器 + BIFF8 記錄）----------
+function readXLS(buf) {
+  const b = new Uint8Array(buf), dv = new DataView(buf);
+  const u16 = (a, o) => o + 1 < a.length ? a[o] | (a[o + 1] << 8) : 0;
+  const u32 = (a, o) => o + 3 < a.length ? (a[o] | (a[o + 1] << 8) | (a[o + 2] << 16) | (a[o + 3] << 24)) >>> 0 : 0;
+  const magic = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+  if (b.length < 512 || magic.some((m, i) => b[i] !== m)) throw new Error('這不是 .xls 檔案');
+  const ss = 1 << u16(b, 0x1E), ms = 1 << u16(b, 0x20), cutoff = u32(b, 0x38), END = 0xFFFFFFFA;
+  let fatSecs = [];
+  for (let i = 0; i < 109; i++) { const s = u32(b, 0x4C + i * 4); if (s < END) fatSecs.push(s); }
+  let dif = u32(b, 0x44), g = 0;
+  while (dif < END && g++ < 10000) {
+    const off = (dif + 1) * ss; if (off + ss > b.length) break;
+    for (let i = 0; i < ss / 4 - 1; i++) { const s = u32(b, off + i * 4); if (s < END) fatSecs.push(s); }
+    dif = u32(b, off + ss - 4);
+  }
+  const fat = [];
+  for (const s of fatSecs) { const off = (s + 1) * ss; if (off + ss > b.length) continue; for (let i = 0; i < ss / 4; i++) fat.push(u32(b, off + i * 4)); }
+  const chain = (start) => {
+    const out = []; let s = start, n = 0;
+    while (s < END && n++ < 1e6) {
+      const off = (s + 1) * ss; if (off >= b.length) break;
+      out.push(b.subarray(off, Math.min(off + ss, b.length)));
+      if (s >= fat.length) break; s = fat[s];
+    }
+    const total = out.reduce((a, x) => a + x.length, 0), r = new Uint8Array(total); let p = 0;
+    for (const x of out) { r.set(x, p); p += x.length; } return r;
+  };
+  const dir = chain(u32(b, 0x30)); let rootStart = 0xFFFFFFFE, rootSize = 0; const entries = [];
+  for (let i = 0; i + 128 <= dir.length; i += 128) {
+    const nl = u16(dir, i + 0x40), type = dir[i + 0x42]; let name = '';
+    for (let k = 0; k + 2 < nl; k += 2) name += String.fromCharCode(u16(dir, i + k));
+    const start = u32(dir, i + 0x74), size = u32(dir, i + 0x78);
+    if (type === 5) { rootStart = start; rootSize = size; }
+    if (type === 2) entries.push({ name, start, size });
+  }
+  const e = entries.find(x => x.name === 'Workbook' || x.name === 'Book');
+  if (!e) throw new Error('找不到工作表');
+  let wb;
+  if (e.size < cutoff) {
+    const mini = chain(rootStart).subarray(0, rootSize), mf = chain(u32(b, 0x3C)), out = [];
+    let s = e.start;
+    while (s < END && out.length * ms < e.size + ms) { out.push(...mini.subarray(s * ms, s * ms + ms)); s = u32(mf, s * 4); }
+    wb = Uint8Array.from(out).subarray(0, e.size);
+  } else wb = chain(e.start).subarray(0, e.size);
+
+  // 全域區：字串表與第一張工作表位置
+  let pos = 0, sstSegs = [], last = false, bof = 0, sheetOff = null;
+  while (pos + 4 <= wb.length) {
+    const id = u16(wb, pos), len = u16(wb, pos + 2), end = Math.min(pos + 4 + len, wb.length), rec = wb.subarray(pos + 4, end); pos = end;
+    if (id === 0x0809 && ++bof > 1) break;
+    if (id === 0x00FC) { sstSegs = [rec]; last = true; continue; }
+    if (id === 0x003C && last) { sstSegs.push(rec); continue; }
+    last = false;
+    if (id === 0x0085 && rec.length >= 6 && rec[5] === 0 && sheetOff === null) sheetOff = u32(rec, 0);
+    if (id === 0x000A) break;
+  }
+  if (sheetOff === null) throw new Error('找不到工作表');
+
+  const sst = [];
+  if (sstSegs.length) {
+    const total = u32(sstSegs[0], 4); let si = 0, p = 8;
+    const u8 = () => { while (si < sstSegs.length && p >= sstSegs[si].length) { si++; p = 0; } return si < sstSegs.length ? sstSegs[si][p++] : null; };
+    const v16 = () => { const a = u8(), c = u8(); return a === null || c === null ? null : a | (c << 8); };
+    const v32 = () => { const a = v16(), c = v16(); return a === null || c === null ? null : (a | (c << 16)) >>> 0; };
+    const skip = (n) => { while (n > 0 && si < sstSegs.length) { if (p >= sstSegs[si].length) { si++; p = 0; continue; } const t = Math.min(n, sstSegs[si].length - p); p += t; n -= t; } };
+    for (let k = 0; k < total; k++) {
+      const cch = v16(), fl = u8(); if (cch === null || fl === null) break;
+      let wide = !!(fl & 1), runs = 0, ext = 0;
+      if (fl & 8) runs = v16() || 0; if (fl & 4) ext = v32() || 0;
+      let s = '', rem = cch;
+      while (rem > 0 && si < sstSegs.length) {
+        if (p >= sstSegs[si].length) { si++; if (si >= sstSegs.length || !sstSegs[si].length) break; wide = !!(sstSegs[si][0] & 1); p = 1; continue; }
+        const sg = sstSegs[si];
+        if (wide) { if (p + 1 >= sg.length) { p = sg.length; continue; } s += String.fromCharCode(sg[p] | (sg[p + 1] << 8)); p += 2; }
+        else { s += String.fromCharCode(sg[p]); p += 1; }
+        rem--;
+      }
+      skip(runs * 4 + ext); sst.push(s);
+    }
+  }
+
+  const fmt = d => (Number.isInteger(d) && Math.abs(d) < 1e15) ? String(d) : String(d);
+  const rk = v => { let d = (v & 2) ? (v | 0) >> 2 : (() => { const t = new DataView(new ArrayBuffer(8)); t.setUint32(4, (v & 0xFFFFFFFC) >>> 0, true); return t.getFloat64(0, true); })(); return (v & 1) ? d / 100 : d; };
+  const f64 = (r, o) => { const t = new DataView(new ArrayBuffer(8)); t.setUint32(0, u32(r, o), true); t.setUint32(4, u32(r, o + 4), true); return t.getFloat64(0, true); };
+  const inl = (r, o) => { const n = u16(r, o), wide = r[o + 2] & 1; let s = '', p = o + 3; for (let i = 0; i < n && p < r.length; i++) { if (wide) { s += String.fromCharCode(u16(r, p)); p += 2; } else s += String.fromCharCode(r[p++]); } return s; };
+  const cells = new Map(); let maxCol = 0, maxRow = -1;
+  const put = (r, c, s) => { if (!cells.has(r)) cells.set(r, new Map()); cells.get(r).set(c, s); if (c > maxCol) maxCol = c; if (r > maxRow) maxRow = r; };
+  pos = sheetOff; let started = false, pf = null;
+  while (pos + 4 <= wb.length) {
+    const id = u16(wb, pos), len = u16(wb, pos + 2), end = Math.min(pos + 4 + len, wb.length), r = wb.subarray(pos + 4, end); pos = end;
+    if (id === 0x0809) { if (started) break; started = true; continue; }
+    if (id === 0x000A) break;
+    if (id === 0x00FD && r.length >= 10) { const i = u32(r, 6); put(u16(r, 0), u16(r, 2), i < sst.length ? sst[i] : ''); }
+    else if (id === 0x0203 && r.length >= 14) put(u16(r, 0), u16(r, 2), fmt(f64(r, 6)));
+    else if (id === 0x027E && r.length >= 10) put(u16(r, 0), u16(r, 2), fmt(rk(u32(r, 6))));
+    else if (id === 0x00BD && r.length >= 6) { const row = u16(r, 0); let c = u16(r, 2), o = 4; while (o + 6 <= r.length - 2) { put(row, c++, fmt(rk(u32(r, o + 2)))); o += 6; } }
+    else if (id === 0x0204 && r.length >= 9) put(u16(r, 0), u16(r, 2), inl(r, 6));
+    else if (id === 0x0006 && r.length >= 14) { if (r[12] === 0xFF && r[13] === 0xFF && r[6] === 0) pf = [u16(r, 0), u16(r, 2)]; else put(u16(r, 0), u16(r, 2), fmt(f64(r, 6))); }
+    else if (id === 0x0207 && pf) { put(pf[0], pf[1], inl(r, 0)); pf = null; }
+  }
+  if (maxRow < 0) throw new Error('檔案裡沒有資料');
+  const table = [];
+  for (let r = 0; r <= maxRow; r++) { const row = Array(maxCol + 1).fill(''); const m = cells.get(r); if (m) for (const [c, s] of m) row[c] = s; table.push(row); }
+  return table;
+}
+
+// ---------- CSV ----------
+function readCSV(text) {
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+  const rows = []; let row = [], f = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (q) { if (ch === '"') { if (text[i + 1] === '"') { f += '"'; i++; } else q = false; } else f += ch; }
+    else if (ch === '"') q = true;
+    else if (ch === ',') { row.push(f); f = ''; }
+    else if (ch === '\n' || ch === '\r') { if (ch === '\r' && text[i + 1] === '\n') i++; row.push(f); f = ''; rows.push(row); row = []; }
+    else f += ch;
+  }
+  if (f || row.length) { row.push(f); rows.push(row); }
+  return rows;
+}
+
+// ---------- 彙整 ----------
+function normDate(s) {
+  const n = Number(s); if (!(n > 20000)) return s;
+  const d = new Date(Date.UTC(1899, 11, 30) + Math.round(n * 86400) * 1000), p = x => String(x).padStart(2, '0');
+  return `${d.getUTCFullYear()}/${p(d.getUTCMonth() + 1)}/${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`;
+}
+function summarize(t) {
+  if (!t.length) throw new Error('檔案裡沒有資料');
+  const h = t[0], col = n => h.indexOf(n);
+  const miss = ['訂單號碼', '商品名稱', '數量'].filter(n => col(n) < 0);
+  if (miss.length) throw new Error('找不到欄位：' + miss.join('、'));
+  const g = (r, n) => { const c = col(n); return c >= 0 && c < r.length ? r[c] : ''; };
+  const agg = new Map(), orders = new Set(), src = new Map(), dates = []; let lines = 0;
+  for (const r of t.slice(1)) {
+    const no = g(r, '訂單號碼'), name = g(r, '商品名稱'); if (!no && !name) continue;
+    lines++; orders.add(no);
+    const sc = g(r, '訂單來源'); if (sc) { if (!src.has(sc)) src.set(sc, new Set()); src.get(sc).add(no); }
+    const d = normDate(g(r, '訂單日期')); if (d) dates.push(d);
+    const qty = Math.trunc(Number(g(r, '數量')) || 0), price = Number(g(r, '商品結帳價')) || 0;
+    const gift = g(r, '商品類型') === '贈品', key = [g(r, '商品貨號'), name, g(r, '選項'), gift].join('\u0001');
+    const cur = agg.get(key) || { sku: g(r, '商品貨號'), name, option: g(r, '選項'), gift, qty: 0, amount: 0 };
+    cur.qty += qty; cur.amount += qty * price; agg.set(key, cur);
+  }
+  const all = [...agg.values()].sort((a, b) => b.qty - a.qty);
+  const items = all.filter(x => !x.gift), gifts = all.filter(x => x.gift);
+  dates.sort();
+  return {
+    orderCount: orders.size, lines, from: dates[0] || '', to: dates[dates.length - 1] || '',
+    sources: [...src].map(([name, s]) => ({ name, orders: s.size })).sort((a, b) => b.orders - a.orders),
+    items, gifts,
+    totalQty: items.reduce((a, x) => a + x.qty, 0), totalAmount: items.reduce((a, x) => a + x.amount, 0),
+    giftQty: gifts.reduce((a, x) => a + x.qty, 0)
+  };
+}
+const esc = s => /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+function toCSV(s) {
+  const L = ['類型,貨號,品名,選項,數量'];
+  for (const r of s.items) L.push(['銷售', r.sku, r.name, r.option, r.qty].map(x => esc(String(x))).join(','));
+  for (const r of s.gifts) L.push(['贈品', r.sku, r.name, r.option, r.qty].map(x => esc(String(x))).join(','));
+  L.push('', ['合計', '', '銷售商品', '', s.totalQty].join(','), ['合計', '', '贈品', '', s.giftQty].join(','));
+  return '﻿' + L.join('\n') + '\n';
+}
+function toText(s) {
+  let t = `訂單 ${s.orderCount} 張｜${s.from} ～ ${s.to}\n` + s.sources.map(x => `・${x.name}：${x.orders} 張`).join('\n');
+  t += `\n\n【銷售商品】共 ${s.totalQty} 件\n` + s.items.map(r => `${r.name}${r.option ? '（' + r.option + '）' : ''}　${r.qty} 件`).join('\n');
+  if (s.gifts.length) t += `\n\n【贈品】共 ${s.giftQty} 件\n` + s.gifts.map(r => `${r.name}　${r.qty} 件`).join('\n');
+  return t + '\n';
+}
+if (typeof module !== 'undefined') module.exports = { readXLS, readCSV, summarize, toCSV, toText };
+
+let cur=null,stamp='';
+const $=id=>document.getElementById(id);
+async function load(f){
+  $('err').textContent='';
+  try{
+    const buf=await f.arrayBuffer();
+    const t=/\.csv$/i.test(f.name)?readCSV(new TextDecoder().decode(buf)):readXLS(buf);
+    cur=summarize(t);stamp=cur.from.slice(0,10).replace(/\//g,'-');
+    $('fn').innerHTML='<b>'+f.name+'</b>';
+    $('head').innerHTML='訂單 <b>'+cur.orderCount+'</b> 張｜'+cur.from+' ～ '+cur.to+'<br>'+
+      cur.sources.map(s=>'・'+s.name+'：'+s.orders+' 張').join('<br>')+
+      '<br><b style="font-size:20px">銷售商品共 '+cur.totalQty+' 件</b>（'+cur.items.length+' 款）';
+    const hd=amt=>'<div class="row hd"><span>品項</span><span><b>數量</b></span></div>';
+    const rows=(a,amt)=>!a.length?'':hd(amt)+a.map(r=>'<div class="row"><span>'+r.name+(r.option?'（'+r.option+'）':'')+'</span><span><b>'+r.qty+'</b>'+'</span></div>').join('');
+    $('items').innerHTML=rows(cur.items,true);
+    $('gifts').innerHTML=rows(cur.gifts,false);$('gh').hidden=!cur.gifts.length;
+    $('out').hidden=false;
+  }catch(e){$('out').hidden=true;$('err').textContent='讀取失敗：'+e.message}
+}
+$('file').onchange=e=>e.target.files[0]&&load(e.target.files[0]);
+const d=$('drop');
+['dragenter','dragover'].forEach(n=>d.addEventListener(n,e=>{e.preventDefault();d.classList.add('on')}));
+['dragleave','drop'].forEach(n=>d.addEventListener(n,e=>{e.preventDefault();d.classList.remove('on')}));
+d.addEventListener('drop',e=>{const f=e.dataTransfer.files[0];f&&load(f)});
+$('dl').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([toCSV(cur)],{type:'text/csv;charset=utf-8'}));a.download='銷售彙整_'+stamp+'.csv';a.click()};
+$('cp').onclick=async()=>{await navigator.clipboard.writeText(toText(cur));$('cp').textContent='已複製'};
+</script></body></html>
