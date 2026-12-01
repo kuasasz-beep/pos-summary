@@ -166,6 +166,12 @@ function statusOf(name, option) {
   const m = name.match(STATUS_RE);
   return (m && norm(m[1])) || norm(option || '') || null;
 }
+function buildGroups(list, keepEmptyFixed) {
+  const fixed = ['現貨', '預購/門市取', '預購/宅配'];
+  const used = list.map(i => i.status);
+  const labels = [...new Set([...(keepEmptyFixed ? fixed : fixed.filter(f => used.includes(f))), ...used.filter(l => l !== '未標示'), ...(used.includes('未標示') ? ['未標示'] : [])])];
+  return labels.map(label => { const its = list.filter(i => i.status === label); return { label, qty: its.reduce((a, x) => a + x.qty, 0), items: its }; });
+}
 function summarize(t) {
   if (!t.length) throw new Error('檔案裡沒有資料');
   const h = t[0], col = n => h.indexOf(n);
@@ -190,7 +196,7 @@ function summarize(t) {
   const all = [...agg.values()].sort((a, b) => b.qty - a.qty);
   const items = all.filter(x => !x.gift), gifts = all.filter(x => x.gift);
   dates.sort();
-  for (const it of items) it.status = statusOf(it.name, it.option) || '未標示';
+  for (const it of items.concat(gifts)) it.status = statusOf(it.name, it.option) || '未標示';
   const cats = new Map(), opts = new Map(), sts = new Map([['現貨', 0], ['預購/門市取', 0], ['預購/宅配', 0]]);
   for (const it of items) {
     const st = it.status; sts.set(st, (sts.get(st) || 0) + it.qty);
@@ -208,7 +214,8 @@ function summarize(t) {
     sources: [...src].map(([name, s]) => ({ name, orders: s.size, paid: [...ot.entries()].filter(([k, v]) => s.has(k)).reduce((a, [, v]) => a + v[0], 0) })).sort((a, b) => b.orders - a.orders),
     items, gifts, listTotal,
     categories: [...cats.values()].sort((a, b) => b.qty - a.qty).map(x => ({ series: x.series, qty: x.qty, subs: [...x.subs].map(([code, qty]) => ({ code, qty })).sort((a, b) => b.qty - a.qty) })),
-    groups: (() => { const fixed = ['現貨', '預購/門市取', '預購/宅配'], labels = [...new Set([...fixed, ...items.map(i => i.status).filter(l => l !== '未標示'), ...(items.some(i => i.status === '未標示') ? ['未標示'] : [])])]; return labels.map(label => { const its = items.filter(i => i.status === label); return { label, qty: its.reduce((a, x) => a + x.qty, 0), items: its }; }); })(),
+    groups: buildGroups(items, true),
+    giftGroups: buildGroups(gifts, false),
     statuses: [...sts].map(([label, qty]) => ({ label, qty })),
     options: [...opts].map(([label, qty]) => ({ label, qty })).sort((a, b) => b.qty - a.qty),
     discounts: [...disc.values()].sort((a, b) => b.amount - a.amount),
@@ -221,7 +228,7 @@ const esc = s => /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
 function toCSV(s) {
   const L = ['類型,狀態,貨號,品名,選項,數量'];
   for (const r of s.items) L.push(['銷售', r.status, r.sku, r.name, r.option, r.qty].map(x => esc(String(x))).join(','));
-  for (const r of s.gifts) L.push(['贈品', '', r.sku, r.name, r.option, r.qty].map(x => esc(String(x))).join(','));
+  for (const r of s.gifts) L.push(['贈品', r.status, r.sku, r.name, r.option, r.qty].map(x => esc(String(x))).join(','));
   L.push('', '供貨狀態,數量');
   for (const x of s.statuses) L.push(x.label + ',' + x.qty);
   L.push('', '分類,細項,數量');
@@ -237,7 +244,7 @@ function toText(s) {
   t += `\n\n【銷售商品】共 ${s.totalQty} 件` + s.groups.map(g => `\n\n${g.label}（合計 ${g.qty} 件）：\n` + (g.items.length ? g.items.map(r => `${r.name}${r.option ? '（' + r.option + '）' : ''}，數量：${r.qty}`).join('\n') : '（無）')).join('');
   t += '\n\n【分類】\n' + s.categories.map(ct => `${ct.series}　${ct.qty} 件` + (ct.subs.length ? '（' + ct.subs.map(x => x.code + ' ' + x.qty).join('、') + '）' : '')).join('\n') + (s.options.length ? '\n選項：' + s.options.map(o => o.label + ' ' + o.qty).join('、') : '');
   t += `\n【折扣】共 ${s.discountTotal.toLocaleString()} 元（標價 ${s.listTotal.toLocaleString()} → 實收 ${s.totalPaid.toLocaleString()}）\n` + s.discounts.map(d => `${d.type}｜${d.label}　${d.n} 筆　${d.amount.toLocaleString()} 元`).join('\n');
-  if (s.gifts.length) t += `\n\n【贈品】共 ${s.giftQty} 件\n` + s.gifts.map(r => `${r.name}　${r.qty} 件`).join('\n');
+  if (s.gifts.length) t += `\n\n【贈品】共 ${s.giftQty} 件` + s.giftGroups.map(g => `\n\n${g.label}（合計 ${g.qty} 件）：\n` + g.items.map(r => `${r.name}，數量：${r.qty}`).join('\n')).join('');
   return t + '\n';
 }
 if (typeof module !== 'undefined') module.exports = { readXLS, readCSV, summarize, toCSV, toText };
@@ -258,11 +265,12 @@ async function load(f){
     const rows=(a,amt)=>!a.length?'':hd(amt)+a.map(r=>'<div class="row"><span>'+r.name+(r.option?'（'+r.option+'）':'')+'</span><span><b>'+r.qty+'</b>'+'</span></div>').join('');
     $('cats').innerHTML='<div class="row hd"><span>系列</span><span><b>數量</b></span></div>'+cur.categories.map(ct=>'<div class="row"><span>'+ct.series+(ct.subs.length?'<br><small class="muted">'+ct.subs.map(x=>x.code+' × '+x.qty).join('　')+'</small>':'')+'</span><span><b>'+ct.qty+'</b></span></div>').join('')+
       (cur.options.length?'<div class="row hd"><span>選項</span><span><b>數量</b></span></div>'+cur.options.map(o=>'<div class="row"><span>'+o.label+'</span><span><b>'+o.qty+'</b></span></div>').join(''):'');
-    $('items').innerHTML=cur.groups.map(g=>'<div class="row" style="border-bottom:2px solid #8886;margin-top:14px"><span><b style="font-size:17px;text-align:left">'+g.label+'</b></span><span><b>'+g.qty+'</b> <small class="muted">件</small></span></div>'+(g.items.length?g.items.map(r=>'<div class="row"><span>'+r.name+(r.option?'（'+r.option+'）':'')+'</span><span><b>'+r.qty+'</b></span></div>').join(''):'<div class="row muted"><span>（無）</span></div>')).join('');
+    const grp=(groups)=>groups.map(g=>'<div class="row" style="border-bottom:2px solid #8886;margin-top:14px"><span><b style="font-size:17px;text-align:left">'+g.label+'</b></span><span><b>'+g.qty+'</b> <small class="muted">件</small></span></div>'+(g.items.length?g.items.map(r=>'<div class="row"><span>'+r.name+(r.option?'（'+r.option+'）':'')+'</span><span><b>'+r.qty+'</b></span></div>').join(''):'<div class="row muted"><span>（無）</span></div>')).join('');
+    $('items').innerHTML=grp(cur.groups);
     $('disc').innerHTML='<div class="row hd"><span>標價 '+cur.listTotal.toLocaleString()+' － 折扣 '+cur.discountTotal.toLocaleString()+' ＝ 實收 '+cur.totalPaid.toLocaleString()+'</span></div>'+
       cur.discounts.map(d=>'<div class="row"><span>'+d.type+'｜'+d.label+'<br><small class="muted">'+d.n+' 筆</small></span><span><b>'+d.amount.toLocaleString()+'</b></span></div>').join('')+
       '<div class="row"><span><b style="font-size:16px">折扣合計</b></span><span><b>'+cur.discountTotal.toLocaleString()+'</b></span></div>';
-    $('gifts').innerHTML=rows(cur.gifts,false);$('gh').hidden=!cur.gifts.length;
+    $('gifts').innerHTML=grp(cur.giftGroups);$('gh').hidden=!cur.gifts.length;
     $('out').hidden=false;
   }catch(e){$('out').hidden=true;$('err').textContent='讀取失敗：'+e.message}
 }
